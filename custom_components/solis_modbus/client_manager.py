@@ -11,9 +11,13 @@ _LOGGER = logging.getLogger(__name__)
 
 # Solis RS485_MODBUS protocol (Hybrid Inverter V3.1 / PV Grid-Connected Inverter V19),
 # section 3.2 "Inter-frame interval requirement": "More than 300ms communications frame
-# interval is required." Applies to every request on the link, read or write. 310ms gives
+# interval is required." Applies to every request on the link, read or write. 310ms gave
 # a small margin above the documented floor (see issue #480).
-MIN_INTER_FRAME_MS = 310
+# GridEnforcer fork (ge-3gq1, Lars 2026-11-20 "Ja, lägg ut X"): 200 ms. Measured on an
+# S6-EH3P20K-H behind an S2-WL-ST the same day: 1120 frames at 200 ms (control 85 regs,
+# meter 37, single 33116, tier frames) with 0 errors, 0 timeouts, 0 reconnects and the
+# same latency as at 310 ms. Below the documented floor, so measured per installation.
+MIN_INTER_FRAME_MS = 200
 
 
 class ModbusClientManager:

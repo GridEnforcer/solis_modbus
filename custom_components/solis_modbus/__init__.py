@@ -794,6 +794,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             controller,
             entry.entry_id,
             suppress_night_issue=bool(config.get(CONF_SUPPRESS_NIGHT_OFFLINE_ISSUE, False)),
+            poll_profile=poll_profile,
         )
     except Exception:
         controller.close_connection()
