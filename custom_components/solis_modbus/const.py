@@ -65,6 +65,10 @@ TOU_VERSION_V2 = 0xAA55
 POLL_PROFILE_FULL = "full"
 POLL_PROFILE_ESSENTIAL = "essential"
 POLL_PROFILE_EXTREME = "extreme"
+# TIERED    — every group, scheduled for control loops (tiered_poll.py): a 1 s
+#             control frame 33073-33157 (+33217 in island), the rest in tiers
+#             of about 10 s / 60 s / 5 min. Ignores the fast/normal/slow intervals.
+POLL_PROFILE_TIERED = "tiered"
 
 CONF_POLL_PROFILE = "poll_profile"
 CONF_EXTREME_INCLUDE_BATTERY = "extreme_include_battery"
@@ -103,6 +107,7 @@ POLL_PROFILES = {
     POLL_PROFILE_FULL: "Full (all sensors)",
     POLL_PROFILE_ESSENTIAL: "Essential only (reduce datalogger load)",
     POLL_PROFILE_EXTREME: "Extreme (meter/CT + PV live only, for control loops)",
+    POLL_PROFILE_TIERED: "Tiered (all sensors; 1 s control frame + 10 s/60 s/5 min tiers, hybrid S2 loggers)",
 }
 
 # Minimum fast-poll interval. The default floor protects the bus for everyone;

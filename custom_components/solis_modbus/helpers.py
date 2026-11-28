@@ -20,6 +20,7 @@ from custom_components.solis_modbus.const import (
     POLL_PROFILE_ESSENTIAL,
     POLL_PROFILE_EXTREME,
     POLL_PROFILE_FULL,
+    POLL_PROFILE_TIERED,
     POLL_PROFILES,
     REGISTER,
     SLAVE,
@@ -242,13 +243,13 @@ def get_poll_profile(config_entry: ConfigEntry) -> str:
 
 
 def is_essential_only(config_entry: ConfigEntry) -> bool:
-    """True when the entry polls a reduced set, i.e. any profile but full.
+    """True when the entry polls a reduced set, i.e. any profile but full or tiered.
 
     Neither reduced profile polls the 43xxx holding groups, so writable entities
     would sit permanently unknown — the write platforms skip creating them
     (issue #149: a switch to expose only read-only entities).
     """
-    return get_poll_profile(config_entry) != POLL_PROFILE_FULL
+    return get_poll_profile(config_entry) not in (POLL_PROFILE_FULL, POLL_PROFILE_TIERED)
 
 
 def extreme_includes_battery(config_entry: ConfigEntry) -> bool:

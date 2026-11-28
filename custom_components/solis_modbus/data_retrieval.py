@@ -17,10 +17,11 @@ from custom_components.solis_modbus.helpers import (
     notify_register_update,
 )
 
-from .const import CONN_TYPE_SERIAL, DOMAIN, MODBUS_ACKNOWLEDGE
+from .const import CONN_TYPE_SERIAL, DOMAIN, MODBUS_ACKNOWLEDGE, POLL_PROFILE_FULL, POLL_PROFILE_TIERED
 from .data.enums import PollSpeed
 from .modbus_controller import RECOVERABLE_REGISTER_READ_EXCEPTIONS, ModbusController
 from .sensors.solis_base_sensor import SolisSensorGroup, cluster_sensors_by_contiguous_registers
+from .tiered_poll import FLAG_FRAME, GRID_EVERY_TICKS, TieredPoller, build_island_frames, build_plan, meter_frame
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class DataRetrieval:
         controller: ModbusController,
         entry_id: str | None = None,
         suppress_night_issue: bool = False,
+        poll_profile: str = POLL_PROFILE_FULL,
     ):
         self._spike_counter = {}
         self.controller: ModbusController = controller
@@ -64,6 +66,9 @@ class DataRetrieval:
         self._entry_id = entry_id
         # Fixed for this instance's lifetime: an options change reloads the entry.
         self._suppress_night_issue = suppress_night_issue
+        self._poll_profile = poll_profile
+        self._tiered: TieredPoller | None = None
+        self._tiered_task = None  # TieredPoller.run task, cancelled on unload
         # None = unknown (an issue may survive from before a restart), so the first
         # night-time pass still clears it; afterwards we skip redundant deletes.
         self._issue_raised: bool | None = None
@@ -449,7 +454,9 @@ class DataRetrieval:
         # FIRST: poll_controller() creates _write_task as its last step, so stopping
         # poll first prevents it spawning a fresh write task after we've cancelled the
         # old one. getattr re-reads _write_task afterwards, catching any it just created.
-        for task_attr in ("_poll_task", "_write_task", "_reconnect_task"):
+        if self._tiered is not None:
+            self._tiered.stopped = True
+        for task_attr in ("_poll_task", "_tiered_task", "_write_task", "_reconnect_task"):
             task = getattr(self, task_attr)
             if task is not None:
                 task.cancel()
@@ -765,6 +772,22 @@ class DataRetrieval:
 
         # Start periodic polling
         self._unsub_listeners.append(async_track_time_interval(self.hass, self.check_connection, timedelta(minutes=2)))
+        if self._poll_profile == POLL_PROFILE_TIERED:
+            self._start_tiered()
+        else:
+            self._start_interval_polling()
+
+        # A background task, not a tracked one: process_write_queue() never ends on
+        # its own, and HA waits for tracked tasks at shutdown ("was still running
+        # after final writes shutdown stage", issue #546). HA cancels background
+        # tasks when it stops; async_stop still cancels this one on unload/reload.
+        self._write_task = self.hass.async_create_background_task(
+            self.controller.process_write_queue(),
+            f"{DOMAIN} write queue {self.controller.host}.{self.controller.slave}",
+        )
+
+    def _start_interval_polling(self) -> None:
+        """The fast/normal/slow interval timers (every profile but tiered)."""
         self._unsub_listeners.append(
             async_track_time_interval(self.hass, self.modbus_update_fast, timedelta(seconds=self.controller.poll_speed.get(PollSpeed.FAST, 5)))
         )
@@ -783,14 +806,99 @@ class DataRetrieval:
             )
         )
 
-        # A background task, not a tracked one: process_write_queue() never ends on
-        # its own, and HA waits for tracked tasks at shutdown ("was still running
-        # after final writes shutdown stage", issue #546). HA cancels background
-        # tasks when it stops; async_stop still cancels this one on unload/reload.
-        self._write_task = self.hass.async_create_background_task(
-            self.controller.process_write_queue(),
-            f"{DOMAIN} write queue {self.controller.host}.{self.controller.slave}",
+    def _start_tiered(self) -> None:
+        """The tiered poller (tiered_poll.py): one 1 s tick loop instead of the timers."""
+        meter = meter_frame(self.controller.sensor_groups)
+        control, frames = build_plan(self.controller.sensor_groups, meter=meter)
+        island_frames = build_island_frames(self.controller.sensor_groups, control)
+        _LOGGER.info(
+            "(%s.%s) Tiered polling: control frame %s, meter frame %s every %d s on grid (33116 every 1 s), %d tier frame(s), %d island frame(s)",
+            self.controller.host,
+            self.controller.slave,
+            f"{control[0]}-{control[0] + control[1] - 1}" if control else "none",
+            f"{meter[0]}-{meter[0] + meter[1] - 1}" if meter else "none",
+            GRID_EVERY_TICKS,
+            len(frames),
+            len(island_frames),
         )
+        self._tiered = TieredPoller(
+            control,
+            frames,
+            island_frames=island_frames,
+            meter=meter,
+            grid_every=GRID_EVERY_TICKS,
+            flag=FLAG_FRAME if control is not None else None,
+            read=self._tiered_read,
+            apply=self._apply_values_to_cache,
+            can_poll=self._tiered_can_poll,
+            writes_pending=self._writes_pending,
+            cached=lambda register: cache_get(self.hass, self.controller, register),
+            on_tick=lambda: notify_register_update(self.hass, self.controller, 90006, self.controller.last_modbus_success),
+            before_tick=self._tiered_image_ok,
+        )
+        self._tiered_task = self.hass.async_create_background_task(
+            self._tiered.run(),
+            f"{DOMAIN} tiered poll {self.controller.host}.{self.controller.slave}",
+        )
+
+    def _tiered_can_poll(self) -> bool:
+        """can_poll for the tiered loop, with the batch poller's link and exception-5 rules.
+
+        The tiered loop reads outside get_modbus_updates, so it has to apply the
+        same two rules itself: a link found down starts check_connection now
+        (#556) instead of waiting for the 2-minute watchdog, and an inverter that
+        answered exception 5 is left alone until its backoff expires (#584).
+        """
+        if not self._can_poll():
+            if self._not_ready_until is not None and not self.controller.connected():
+                self._reset_not_ready_pause()
+            self._request_reconnect()
+            return False
+        return not self._poll_paused_for_not_ready()
+
+    async def _tiered_read(self, start_register: int, count: int, is_holding: bool) -> tuple[list[int] | None, int | None]:
+        """One tiered-loop read, feeding the exception-5 backoff and the reconnect request."""
+        values, exc = await self._read_register_block_with_exception(start_register, count, is_holding)
+        if values is None:
+            if exc == MODBUS_ACKNOWLEDGE:
+                self._note_inverter_not_ready()
+            elif not self._can_poll() or self.controller.last_read_unanswered is True:
+                if self._not_ready_until is not None:
+                    self._reset_not_ready_pause()
+                self._request_reconnect()
+            return values, exc
+        if self._not_ready_since is not None:
+            self._clear_inverter_not_ready(recovered=True)
+        elif self._not_ready_issue_raised is not False:
+            self._update_not_ready_issue(False)
+        return values, exc
+
+    def _writes_pending(self) -> bool:
+        """True while a write is queued or being sent: tier frames wait for it."""
+        queue = self.controller.write_queue
+        return not queue.empty() or getattr(queue, "_unfinished_tasks", 0) > 0
+
+    def _apply_values_to_cache(self, start_register: int, values: list[int]) -> None:
+        """Store a frame's values register by register (spike filter, cache, notify)."""
+        for i, value in enumerate(values):
+            reg = start_register + i
+            corrected_value = self.spike_filtering(reg, value)
+            cache_save(self.hass, self.controller, reg, corrected_value)
+            notify_register_update(self.hass, self.controller, reg, corrected_value)
+        self.controller._data_received = True
+
+    async def _tiered_image_ok(self) -> bool:
+        """Blank-image guard for the tiered loop: same rule as get_modbus_updates (#540)."""
+        connection = self.controller.connection_count
+        if self._image_checked_on == connection:
+            return True
+        blank = await self._image_is_blank()
+        if blank is None and self._inconclusive_image_probes >= _MAX_INCONCLUSIVE_IMAGE_PROBES:
+            self._inconclusive_image_probes = 0
+        elif blank is not False:
+            return False
+        self._image_checked_on = connection
+        return True
 
     async def modbus_update_all(self):
         """Updates all sensor groups regardless of their poll speed.

@@ -31,6 +31,7 @@ from custom_components.solis_modbus.const import (
     POLL_PROFILE_ESSENTIAL,
     POLL_PROFILE_EXTREME,
     POLL_PROFILE_FULL,
+    POLL_PROFILE_TIERED,
     POLL_PROFILES,
 )
 from custom_components.solis_modbus.helpers import (
@@ -136,7 +137,7 @@ class TestProfileResolution:
 
     @pytest.mark.parametrize(
         ("profile", "expected"),
-        [(POLL_PROFILE_FULL, False), (POLL_PROFILE_ESSENTIAL, True), (POLL_PROFILE_EXTREME, True)],
+        [(POLL_PROFILE_FULL, False), (POLL_PROFILE_ESSENTIAL, True), (POLL_PROFILE_EXTREME, True), (POLL_PROFILE_TIERED, False)],
     )
     def test_is_essential_only_means_any_reduced_profile(self, profile, expected):
         # The write platforms gate on this: neither reduced profile polls the
@@ -323,7 +324,7 @@ class TestSchemaOptions:
             assert CONF_POLL_PROFILE in keys
             assert CONF_EXTREME_INCLUDE_BATTERY in keys
             assert CONF_EXTREME_INCLUDE_SMART_PORT in keys
-        assert set(POLL_PROFILES) == {POLL_PROFILE_FULL, POLL_PROFILE_ESSENTIAL, POLL_PROFILE_EXTREME}
+        assert set(POLL_PROFILES) == {POLL_PROFILE_FULL, POLL_PROFILE_ESSENTIAL, POLL_PROFILE_EXTREME, POLL_PROFILE_TIERED}
 
     def test_profile_values_are_rejected_when_unknown(self):
         schema = vol.Schema(dict(BASE_CONFIG_SCHEMA), extra=vol.ALLOW_EXTRA)
