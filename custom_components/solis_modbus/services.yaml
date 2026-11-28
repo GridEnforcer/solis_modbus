@@ -245,6 +245,12 @@ solis_dispatch:
       description: Requires Remote Dispatch V02 or later. Inhibit battery discharge during the dispatch (omit = leave unchanged)
       selector:
         boolean:
+    off_grid_battery_standby:
+      name: Off-grid battery standby
+      description: Keep the battery idle if the grid drops during the dispatch. Default off, so the battery feeds the backup load in an outage; always written.
+      default: false
+      selector:
+        boolean:
     soc_min:
       name: SOC lower limit
       selector:
@@ -401,6 +407,12 @@ solis_dispatch_schedule:
     disable_discharge:
       name: Disable discharge
       description: Requires Remote Dispatch V02 or later
+      selector:
+        boolean:
+    off_grid_battery_standby:
+      name: Off-grid battery standby
+      description: Keep the battery idle if the grid drops during the period. Default off (battery feeds the backup load); always written.
+      default: false
       selector:
         boolean:
     soc_min:

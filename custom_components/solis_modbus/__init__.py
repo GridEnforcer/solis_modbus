@@ -159,6 +159,7 @@ SCHEME_DISPATCH = vol.Schema(
         vol.Optional("pv_shutdown"): vol.Coerce(bool),
         vol.Optional("allow_grid_charge"): vol.Coerce(bool),
         vol.Optional("disable_discharge"): vol.Coerce(bool),
+        vol.Optional("off_grid_battery_standby", default=False): vol.Coerce(bool),
         vol.Optional("soc_min"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("soc_max"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("battery_reserve_soc"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
@@ -181,6 +182,7 @@ SCHEME_DISPATCH_SCHEDULE = vol.Schema(
         vol.Optional("pv_shutdown"): vol.Coerce(bool),
         vol.Optional("allow_grid_charge"): vol.Coerce(bool),
         vol.Optional("disable_discharge"): vol.Coerce(bool),
+        vol.Optional("off_grid_battery_standby", default=False): vol.Coerce(bool),
         vol.Optional("soc_min", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("soc_max", default=100): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("battery_reserve_soc"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
@@ -192,11 +194,19 @@ SCHEME_DISPATCH_SCHEDULE = vol.Schema(
 )
 
 
-def _dispatch_function_value(pv_shutdown, allow_grid_charge, disable_discharge, battery_reserve=None, pv_limit=None) -> int:
+def _dispatch_function_value(pv_shutdown, allow_grid_charge, disable_discharge, battery_reserve=None, pv_limit=None, off_grid_standby=False) -> int:
     """Build the 44108 function bitfield. Each 2-bit pair: 0 = leave unchanged
     ("invalid"), then per-field semantics (PV shutdown: 1 off / 2 on;
-    grid-charge: 1 allowed / 2 not allowed; discharge-disable, battery reserve
-    and PV power-limit switches: 1 off / 2 on)."""
+    grid-charge: 1 allowed / 2 not allowed; off-grid battery standby,
+    discharge-disable, battery reserve and PV power-limit switches: 1 off / 2 on).
+
+    Off-grid battery standby (bits 6-7) is written as "off" unless asked for:
+    with it on, the battery stays idle when the grid drops and the backup load
+    goes dark (Solis Smart Control V1.0: "Disable - Battery supports backup
+    load in off grid"). Writing it every time keeps a setting made by another
+    controller (e.g. SolisCloud) from silently surviving into an outage
+    (ge-3gq1, Lars 2026-11-28). ``None`` leaves the inverter's value unchanged.
+    """
 
     def pair(value, true_code, false_code):
         if value is None:
@@ -206,6 +216,7 @@ def _dispatch_function_value(pv_shutdown, allow_grid_charge, disable_discharge, 
     return (
         pair(pv_shutdown, 2, 1)  # bits 0-1
         | (pair(allow_grid_charge, 1, 2) << 4)  # bits 4-5
+        | (pair(off_grid_standby, 2, 1) << 6)  # bits 6-7: off = battery feeds backup when the grid drops
         | (pair(battery_reserve, 2, 1) << 8)  # bits 8-9 (uses 44111)
         | (pair(disable_discharge, 2, 1) << 10)  # bits 10-11
         | (pair(pv_limit, 2, 1) << 14)  # bits 14-15 (uses 44112)
@@ -481,6 +492,7 @@ async def async_setup(hass: HomeAssistant, entry: ConfigEntry):
             call.data.get("disable_discharge"),
             True if call.data.get("battery_reserve_soc") is not None else None,
             True if call.data.get("pv_limit_percent") is not None else None,
+            call.data.get("off_grid_battery_standby", False),
         )
 
     async def service_dispatch(call: ServiceCall) -> None:
@@ -521,7 +533,9 @@ async def async_setup(hass: HomeAssistant, entry: ConfigEntry):
         _require_hybrid(controller)
         async with controller.write_batch():
             await controller.async_write_holding_register(DISPATCH_MODE_REG, 1)
-            await controller.async_write_holding_register(DISPATCH_FUNCTION_REG, 1)
+            # PV shutdown off, and off-grid battery standby off so the battery
+            # feeds the backup load if the grid drops after the release.
+            await controller.async_write_holding_register(DISPATCH_FUNCTION_REG, _dispatch_function_value(False, None, None))
             await controller.async_write_holding_register(DISPATCH_MASTER_REG, 0)
 
     async def service_dispatch_schedule(call: ServiceCall) -> None:

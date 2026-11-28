@@ -14,6 +14,8 @@ from custom_components.solis_modbus.const import DOMAIN
 from custom_components.solis_modbus.data.enums import InverterType
 from custom_components.solis_modbus.runtime import SolisRuntimeData
 
+OG = 1 << 6  # 44108 bits 6-7 = 1: off-grid battery standby off, always written
+
 
 def test_s32_words():
     assert _s32_words(-600) == [0xFFFF, 0xFDA8]  # import 6 kW (x10 W)
@@ -22,16 +24,26 @@ def test_s32_words():
 
 
 def test_function_value_pairs():
-    assert _dispatch_function_value(None, None, None) == 0
-    assert _dispatch_function_value(True, None, None) == 2  # PV shutdown on
-    assert _dispatch_function_value(False, None, None) == 1  # PV shutdown off
-    assert _dispatch_function_value(None, True, None) == 1 << 4  # grid charge allowed
-    assert _dispatch_function_value(None, False, None) == 2 << 4  # not allowed
-    assert _dispatch_function_value(None, None, True) == 2 << 10  # discharge disabled
-    assert _dispatch_function_value(True, True, True) == 2 | (1 << 4) | (2 << 10)
-    assert _dispatch_function_value(None, None, None, True, None) == 2 << 8  # battery reserve on
-    assert _dispatch_function_value(None, None, None, None, True) == 2 << 14  # PV limit switch on
-    assert _dispatch_function_value(None, None, None, False, False) == (1 << 8) | (1 << 14)
+    # Off-grid battery standby (bits 6-7) is written "off" (1) by default (ge-3gq1).
+    assert _dispatch_function_value(None, None, None) == OG
+    assert _dispatch_function_value(True, None, None) == 2 | OG  # PV shutdown on
+    assert _dispatch_function_value(False, None, None) == 1 | OG  # PV shutdown off
+    assert _dispatch_function_value(None, True, None) == (1 << 4) | OG  # grid charge allowed
+    assert _dispatch_function_value(None, False, None) == (2 << 4) | OG  # not allowed
+    assert _dispatch_function_value(None, None, True) == (2 << 10) | OG  # discharge disabled
+    assert _dispatch_function_value(True, True, True) == 2 | (1 << 4) | (2 << 10) | OG
+    assert _dispatch_function_value(None, None, None, True, None) == (2 << 8) | OG  # battery reserve on
+    assert _dispatch_function_value(None, None, None, None, True) == (2 << 14) | OG  # PV limit switch on
+    assert _dispatch_function_value(None, None, None, False, False) == (1 << 8) | (1 << 14) | OG
+
+
+def test_off_grid_battery_standby_bits():
+    # Solis Smart Control V1.0: 44108 BIT06-07, 1 = Disable (battery supports the
+    # backup load off grid), 2 = Enable (battery idle off grid), 0 = leave unchanged.
+    assert _dispatch_function_value(None, None, None) & (3 << 6) == 1 << 6
+    assert _dispatch_function_value(None, None, None, off_grid_standby=False) == 1 << 6
+    assert _dispatch_function_value(None, None, None, off_grid_standby=True) == 2 << 6
+    assert _dispatch_function_value(None, None, None, off_grid_standby=None) == 0
 
 
 def test_system_limits():
@@ -252,7 +264,7 @@ async def test_dispatch_grid_import_sequence(hass: HomeAssistant, controller):
     blocks = [c.args for c in controller.async_write_holding_registers.await_args_list]
     assert blocks == [
         (44100, [1, 30, 0, 0xFFFF, 0xFFFF]),
-        (44105, [3, 0xFFFF, 0xFDA8, 2, 0, 100, 40, 10000]),
+        (44105, [3, 0xFFFF, 0xFDA8, 2 | OG, 0, 100, 40, 10000]),
     ]
     assert single_writes(controller) == []
 
@@ -265,7 +277,7 @@ async def test_dispatch_battery_charge_positive_sign(hass: HomeAssistant, contro
     blocks = [c.args for c in controller.async_write_holding_registers.await_args_list]
     # battery_charge => mode 2, positive power 3000 W -> raw 300
     assert blocks[0] == (44100, [1, 30, 0, 0xFFFF, 0xFFFF])
-    assert blocks[1] == (44105, [2, 0, 300, 0, 0, 100, 40, 10000])
+    assert blocks[1] == (44105, [2, 0, 300, OG, 0, 100, 40, 10000])
 
 
 @pytest.mark.asyncio
@@ -297,7 +309,7 @@ async def test_dispatch_rejected_without_capability(hass: HomeAssistant, control
 async def test_dispatch_stop_verified_revert(hass: HomeAssistant, controller):
     await setup_services(hass, controller)
     await hass.services.async_call(DOMAIN, "solis_dispatch_stop", {}, blocking=True)
-    assert single_writes(controller) == [(44105, 1), (44108, 1), (44100, 0)]
+    assert single_writes(controller) == [(44105, 1), (44108, 1 | OG), (44100, 0)]
 
 
 @pytest.mark.asyncio
@@ -334,7 +346,7 @@ async def test_dispatch_schedule_period_block(hass: HomeAssistant, controller):
             blocking=True,
         )
     # period 2 base = 44116 + 14 = 44130
-    controller.async_write_holding_registers.assert_awaited_once_with(44130, [1, (8 << 8) | 30, 16 << 8, 3, 0xFFFF, 0xFDA8, 2, 0, 100, 40, 10000])
+    controller.async_write_holding_registers.assert_awaited_once_with(44130, [1, (8 << 8) | 30, 16 << 8, 3, 0xFFFF, 0xFDA8, 2 | OG, 0, 100, 40, 10000])
     # current reserve/PV-limit pair of period 2 is read back, not zeroed (#500)
     controller.async_read_holding_register.assert_awaited_once_with(44139, 2)
     # enabled -> long failsafe + master on
@@ -362,7 +374,7 @@ async def test_dispatch_preserves_reserve_and_pv_limit(hass: HomeAssistant, cont
     controller.async_read_holding_register.assert_awaited_once_with(44111, 2)
     blocks = [c.args for c in controller.async_write_holding_registers.await_args_list]
     # function 0: the reserve and PV-limit switches keep their current state
-    assert blocks[1] == (44105, [1, 0, 0, 0, 0, 100, 25, 8000])
+    assert blocks[1] == (44105, [1, 0, 0, OG, 0, 100, 25, 8000])
 
 
 @pytest.mark.asyncio
@@ -378,7 +390,7 @@ async def test_dispatch_sets_reserve_and_pv_limit(hass: HomeAssistant, controlle
     # both supplied: no read needed, and both switches enabled in 44108
     controller.async_read_holding_register.assert_not_awaited()
     blocks = [c.args for c in controller.async_write_holding_registers.await_args_list]
-    assert blocks[1] == (44105, [5, 0, 0, (2 << 8) | (2 << 14), 0, 100, 30, 5550])
+    assert blocks[1] == (44105, [5, 0, 0, (2 << 8) | (2 << 14) | OG, 0, 100, 30, 5550])
 
 
 @pytest.mark.asyncio
@@ -387,7 +399,7 @@ async def test_dispatch_sets_one_and_preserves_the_other(hass: HomeAssistant, co
     with patch("custom_components.solis_modbus.helpers.cache_get", side_effect=lambda _hass, _controller, register: {34502: 0xAA55, 34503: 3}.get(register)):
         await hass.services.async_call(DOMAIN, "solis_dispatch", {"mode": "battery_hold", "pv_limit_percent": 0}, blocking=True)
     blocks = [c.args for c in controller.async_write_holding_registers.await_args_list]
-    assert blocks[1] == (44105, [1, 0, 0, 2 << 14, 0, 100, 40, 0])
+    assert blocks[1] == (44105, [1, 0, 0, (2 << 14) | OG, 0, 100, 40, 0])
 
 
 @pytest.mark.asyncio
@@ -412,7 +424,7 @@ async def test_dispatch_schedule_sets_reserve_and_pv_limit(hass: HomeAssistant, 
             blocking=True,
         )
     controller.async_read_holding_register.assert_not_awaited()
-    controller.async_write_holding_registers.assert_awaited_once_with(44116, [0, 0, 0, 1, 0, 0, (2 << 8) | (2 << 14), 0, 100, 20, 10000])
+    controller.async_write_holding_registers.assert_awaited_once_with(44116, [0, 0, 0, 1, 0, 0, (2 << 8) | (2 << 14) | OG, 0, 100, 20, 10000])
 
 
 @pytest.mark.asyncio
