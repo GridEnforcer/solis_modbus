@@ -21,7 +21,15 @@ from .const import CONN_TYPE_SERIAL, DOMAIN, MODBUS_ACKNOWLEDGE, POLL_PROFILE_FU
 from .data.enums import PollSpeed
 from .modbus_controller import RECOVERABLE_REGISTER_READ_EXCEPTIONS, ModbusController
 from .sensors.solis_base_sensor import SolisSensorGroup, cluster_sensors_by_contiguous_registers
-from .tiered_poll import FLAG_FRAME, GRID_EVERY_TICKS, TieredPoller, build_island_frames, build_plan, meter_frame
+from .tiered_poll import (
+    FLAG_FRAME,
+    GRID_EVERY_TICKS,
+    TieredPoller,
+    build_island_frames,
+    build_plan,
+    meter_frame,
+    port_frame,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -809,14 +817,17 @@ class DataRetrieval:
     def _start_tiered(self) -> None:
         """The tiered poller (tiered_poll.py): one 1 s tick loop instead of the timers."""
         meter = meter_frame(self.controller.sensor_groups)
-        control, frames = build_plan(self.controller.sensor_groups, meter=meter)
+        port = port_frame(self.controller.sensor_groups)
+        control, frames = build_plan(self.controller.sensor_groups, meter=meter, port=port)
         island_frames = build_island_frames(self.controller.sensor_groups, control)
         _LOGGER.info(
-            "(%s.%s) Tiered polling: control frame %s, meter frame %s every %d s on grid (33116 every 1 s), %d tier frame(s), %d island frame(s)",
+            "(%s.%s) Tiered polling: control frame %s, meter frame %s and smart port %s every %d s on grid "
+            "(33116 every 1 s), %d tier frame(s), %d island frame(s)",
             self.controller.host,
             self.controller.slave,
             f"{control[0]}-{control[0] + control[1] - 1}" if control else "none",
             f"{meter[0]}-{meter[0] + meter[1] - 1}" if meter else "none",
+            f"{port[0]}-{port[0] + port[1] - 1}" if port else "none",
             GRID_EVERY_TICKS,
             len(frames),
             len(island_frames),
@@ -826,6 +837,7 @@ class DataRetrieval:
             frames,
             island_frames=island_frames,
             meter=meter,
+            port=port,
             grid_every=GRID_EVERY_TICKS,
             flag=FLAG_FRAME if control is not None else None,
             read=self._tiered_read,

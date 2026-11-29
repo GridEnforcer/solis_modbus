@@ -4399,6 +4399,23 @@ hybrid_sensors = [
         ],
     },
     {
+        # Whether the off-grid overdischarge SoC 43137 applies: 1 off, 2 on; with
+        # anything else the inverter runs an island down to 43011. The
+        # GridEnforcer Solis adapter picks its island floor from it (2026-11-29).
+        "register_start": 43677,
+        "poll_speed": PollSpeed.FAST,
+        "entities": [
+            {
+                "name": "Off-Grid Overdischarge SOC Switch",
+                "category": Category.BATTERY_SETTING,
+                "unique": "solis_modbus_inverter_offgrid_overdischarge_soc_switch",
+                "register": ["43677"],
+                "multiplier": 1,
+                "state_class": SensorStateClass.MEASUREMENT,
+            }
+        ],
+    },
+    {
         "register_start": 43249,
         "poll_speed": PollSpeed.SLOW,
         "entities": [

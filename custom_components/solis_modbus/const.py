@@ -66,7 +66,7 @@ POLL_PROFILE_FULL = "full"
 POLL_PROFILE_ESSENTIAL = "essential"
 POLL_PROFILE_EXTREME = "extreme"
 # TIERED    — every group, scheduled for control loops (tiered_poll.py): a 1 s
-#             control frame 33073-33157 (+33217 in island), the rest in tiers
+#             control frame 33057-33157 (+33217 in island), the rest in tiers
 #             of about 10 s / 60 s / 5 min. Ignores the fast/normal/slow intervals.
 POLL_PROFILE_TIERED = "tiered"
 

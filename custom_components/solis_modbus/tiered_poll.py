@@ -13,9 +13,15 @@ registers. Measured on an S6-EH3P20K-H (2026-11-17/18):
 
 Plan:
 
-* **Control frame** (every 1 s, fixed tick): 33073-33157: phase V/I, AC
-  power, frequency, status, fault and operating bits, meter, battery V/I,
-  SoC, BMS limits, loads, battery and grid-port power, backup per-phase V/I.
+* **Control frame** (every 1 s, fixed tick): 33057-33157: total PV power,
+  PV bus voltages, phase V/I, AC power, frequency, status, fault and operating
+  bits, meter, battery V/I, SoC, BMS limits, loads, battery and grid-port
+  power, backup per-phase V/I. It started at 33073 until 2026-11-29; total PV
+  went in so the house load (meter + PV + battery - smart port) is one moment
+  and the charger guard sees PV every second in island. The PV strings
+  (33049-33056, display only) stay out: from 33049 the frame (109 registers)
+  left no room for an island frame after 33217, and the island set aged
+  from 10 s to 40 s in simulation.
 * **Grid** (Lars 2026-11-20: "2 sekunder som snabbast", "använd bara
   trefasvärden"): the control frame and the meter's three-phase block
   33250-33286 (``METER_FRAME``: per-phase V/I/P, total P, import/export
@@ -26,6 +32,13 @@ Plan:
   those ticks is free for the tiers. The meter's single-phase block 33126-33131
   stays inside the control frame because splitting the frame costs an extra
   frame (about +346 ms/s), but nothing may use its values.
+* **Smart port** (Lars 2026-11-29: grid, backup and smart port "skall väl läsas
+  samtidigt så ofta som det går"): 34391-34393, the smart port's power per
+  phase (``PORT_FRAME``), goes with the grid frames, so the house load computed
+  from the meter, the DC side and the port comes from one moment. It is read
+  right after the meter frame when it fits before the next tick, otherwise
+  right after 33116 on the next tick, about 1 s later. In island it stays in
+  the island set: the island tick is full.
 * **Island extra**: while 33116 (grid fault bits) is non-zero, also 33217
   Battery Current Fast every tick (33134/33149 are smoothed inside the
   inverter). Control frame + 33217 fill the second (each frame costs its
@@ -34,8 +47,11 @@ Plan:
   (``ISLAND_REGISTERS``: floors, mirrors, PV, GEN/smart port); the other
   frames wait until the grid is back.
 * **Tiers** for every other register the configured sensor groups poll:
-  FAST groups every 10 s, NORMAL 60 s, SLOW 300 s, ONCE once. A few groups
-  are moved by ``TIER_OVERRIDES``. Neighbouring groups of one tier and one
+  FAST groups every 10 s, NORMAL 60 s, SLOW 300 s, ONCE once. Groups are
+  moved by ``TIER_OVERRIDES``, following the register map (who reads and who
+  writes each group, and what a stale value costs; Lars 2026-11-29,
+  solis-registerkarta-lastider-2026-11-29): settings nobody uses go to
+  ``HOURLY``. Neighbouring groups of one tier and one
   function code are merged, and every frame is cut to at most
   ``MAX_SIDE_FRAME_REGS`` registers so it fits in the gap before the next
   tick.
@@ -71,12 +87,13 @@ LAT_BASE_S = 0.045
 LAT_PER_REG_S = 0.0021
 LAT_MARGIN_S = 0.03
 
-CONTROL_FRAME = (33073, 85)  # 33073-33157
+CONTROL_FRAME = (33057, 101)  # 33057-33157
 METER_FRAME = (33250, 37)  # 33250-33286, the meter's three-phase block
 # On grid the control and meter frames are read every GRID_EVERY_TICKS ticks
 # (2 s); in island the control frame stays every tick and the meter is not read.
 GRID_EVERY_TICKS = 2
 FLAG_FRAME = (33116, 1)  # the grid fault bits alone, on the ticks between
+PORT_FRAME = (34391, 3)  # smart port active power per phase, with the grid frames
 ISLAND_FLAG_REGISTER = 33116  # grid fault status bits, != 0 in island
 ISLAND_EXTRA = (33217, 1)  # Battery Current Fast
 # In island only these registers are read beside the control frame (Lars:
@@ -92,11 +109,15 @@ ISLAND_REGISTERS: dict[int, int] = {
     43137: 1,  # off-grid overdischarge SoC (the island floor)
     33530: 1, 33531: 1, 33532: 1, 33533: 1, 33534: 1, 33535: 1,  # generator / GEN port power
     34391: 1, 34392: 1, 34393: 1,  # smart port power
+    43010: 2,  # max charge SoC: the charger guard's "Solis full" (2026-11-29)
     43011: 2, 43024: 2,  # overdischarge SoC, backup SoC (floors)
+    43677: 2,  # whether 43137 applies (1 off, 2 on) (2026-11-29)
     43117: 2, 43118: 2,  # battery max charge/discharge current
     33043: 2,  # battery temperature (BMS)
 }  # fmt: skip
-ISLAND_MAX_FRAME_REGS = 14
+# Small enough that one island frame fits after the control frame and 33217
+# in the same second (control 101 registers since 2026-11-29).
+ISLAND_MAX_FRAME_REGS = 10
 # The control frame (about 0.22 s) and 33217 (about 0.05 s) with their
 # gaps already fill the second: no third frame fits. So on every
 # ISLAND_EXTRA_SKIP_EVERY-th tick the 33217 slot is given to one island frame.
@@ -106,7 +127,8 @@ MAX_SIDE_FRAME_REGS = 37
 MERGE_MAX_GAP = 40
 
 ONCE = 0
-TIER_INTERVALS: dict[int, float] = {1: 10.0, 2: 60.0, 3: 300.0, ONCE: math.inf}
+HOURLY = 4
+TIER_INTERVALS: dict[int, float] = {1: 10.0, 2: 60.0, 3: 300.0, HOURLY: 3600.0, ONCE: math.inf}
 TIER_BY_SPEED = {
     PollSpeed.FAST: 1,
     PollSpeed.NORMAL: 2,
@@ -114,22 +136,54 @@ TIER_BY_SPEED = {
     PollSpeed.ONCE: ONCE,
     PollSpeed.STARTUP: ONCE,
 }
-# Group start register -> tier (agreed for the S6-EH3P bench, 2026-11-17).
+# Group start register -> tier. Agreed for the S6-EH3P bench 2026-11-17 and
+# redone from the register map 2026-11-29 (Lars: "Bygg enligt förslaget"):
+# what Core, the adapters, the charger guard and the dashboards read, who
+# writes it, and what a stale value costs. Groups not listed keep their
+# upstream poll speed.
 TIER_OVERRIDES: dict[int, int] = {
+    # 10 s
     33200: 1,  # setting mirrors + 33217 Battery Current Fast
     43128: 1,  # RC block incl. 43137 off-grid overdischarge SoC (a floor)
-    43007: 2,  # battery settings incl. 43011/43024 (floors), read within 60 s
+    43007: 1,  # battery settings: every SoC level (43010, 43011, 43018, 43024); a change must show quickly
+    43677: 1,  # whether the off-grid floor 43137 applies (Solis adapter's floor)
+    # 60 s
     43110: 2,  # storage mode
-    43117: 2,  # battery max charge/discharge current
-    44100: 2,  # remote dispatch block
-    33022: 2,  # clock
-    33029: 2,  # PV energy
-    33161: 2,  # battery/grid energy
-    33580: 2,  # household/backup energy
-    33243: 2,  # EPM / parallel
-    34328: 2,  # smart port V/I
-    34391: 2,  # smart port power
-    34504: 2,  # remote dispatch running status
+    43117: 2,  # battery max charge/discharge current (Solis adapter: rated kW)
+    44100: 2,  # remote dispatch block (Solis adapter: release a dispatch left running)
+    33041: 2,  # max inverter current (fixed), BMS battery temperature: display only
+    33049: 2,  # PV string V/I: display only (total PV is in the control frame)
+    33512: 2,  # AC grid port per phase: display only
+    33530: 2,  # generator power: an adapter attribute nobody reads
+    # 5 min: energy counters (the energy dashboard sums per hour) and display only
+    33243: 3,  # parallel inverter readings
+    33247: 3,  # EPM
+    34328: 3,  # smart port V/I
+    34348: 3,  # BMS cell voltages and temperatures
+    34504: 3,  # remote dispatch running status
+    # Clock and the energy counters 33022, 33029, 33161 and 33580 are SLOW
+    # upstream (5 min); they were moved to 60 s here 2026-11-17 and back 2026-11-29.
+    # 1 h: settings nobody in GridEnforcer uses (time-of-use, export limits,
+    # generator, peak shaving); a change in the Solis app shows within the hour.
+    33289: HOURLY,  # TOU function version
+    43070: HOURLY,  # output limit gate
+    43073: HOURLY,  # grid feed-in switch, backflow power
+    43081: HOURLY,  # output power clamp
+    43141: HOURLY,  # time-charging slots 1-3
+    43173: HOURLY,  # time-charging slots 4-5
+    43195: HOURLY,  # export calibration
+    43249: HOURLY,  # special settings
+    43282: HOURLY,  # RC timeout
+    43291: HOURLY,  # flexible export
+    43302: HOURLY,  # hybrid auxiliary control flags
+    43340: HOURLY,  # generator set enable switch
+    43361: HOURLY,  # generator settings
+    43483: HOURLY,  # hybrid function control
+    43487: HOURLY,  # peak shaving
+    43707: HOURLY,  # grid time of use V2, charge
+    43750: HOURLY,  # grid time of use V2, discharge
+    43815: HOURLY,  # generator charging switch
+    44280: HOURLY,  # remote active power control command
 }
 # Mirror register (read fast) -> registers of the settings it mirrors.
 TRIGGERS: dict[int, tuple[int, ...]] = {
@@ -199,6 +253,7 @@ def build_plan(
     *,
     control: tuple[int, int] | None = CONTROL_FRAME,
     meter: tuple[int, int] | None = None,
+    port: tuple[int, int] | None = None,
     max_regs: int = MAX_SIDE_FRAME_REGS,
     max_gap: int = MERGE_MAX_GAP,
 ) -> tuple[tuple[int, int] | None, list[Frame]]:
@@ -208,7 +263,8 @@ def build_plan(
     ``start_register``, ``poll_speed``). The control frame is used only when
     at least one polled register lies inside it; registers it covers are left
     out of the tiers. Registers inside `meter` (the fast meter frame, see
-    ``meter_frame``) are left out of the tiers too.
+    ``meter_frame``) and inside `port` (``port_frame``) are left out of the
+    tiers too.
     """
     group_regs: list[tuple[int, int, list[int]]] = []  # (start, tier, registers)
     all_regs: set[int] = set()
@@ -225,8 +281,9 @@ def build_plan(
         ctrl = control
 
     def outside_control(reg: int) -> bool:
-        if meter is not None and meter[0] <= reg < meter[0] + meter[1]:
-            return False
+        for fast in (meter, port):
+            if fast is not None and fast[0] <= reg < fast[0] + fast[1]:
+                return False
         return ctrl is None or not (ctrl[0] <= reg < ctrl[0] + ctrl[1])
 
     # Per tier: contiguous runs of the groups, outside the control frame.
@@ -264,6 +321,11 @@ def meter_frame(groups: Iterable, frame: tuple[int, int] = METER_FRAME) -> tuple
     """The fast meter frame if any configured group polls a register in it."""
     polled = {int(r) for g in groups for s in g.sensors for r in s.registrars}
     return frame if any(frame[0] <= r < frame[0] + frame[1] for r in polled) else None
+
+
+def port_frame(groups: Iterable, frame: tuple[int, int] = PORT_FRAME) -> tuple[int, int] | None:
+    """The smart port frame if any configured group polls a register in it."""
+    return meter_frame(groups, frame)
 
 
 def build_island_frames(groups: Iterable, control: tuple[int, int] | None) -> list[Frame]:
@@ -396,6 +458,7 @@ class TieredPoller:
         island_extra: tuple[int, int] | None = ISLAND_EXTRA,
         island_frames: list[Frame] | None = None,
         meter: tuple[int, int] | None = None,
+        port: tuple[int, int] | None = None,
         grid_every: int = 1,
         flag: tuple[int, int] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -415,6 +478,9 @@ class TieredPoller:
         self._cached = cached
         self.island_extra = island_extra
         self.meter = meter
+        self.port = port
+        self.port_reads = 0
+        self._port_due = False
         self.grid_every = max(1, int(grid_every))
         self.flag = flag
         self.flag_reads = 0
@@ -446,6 +512,12 @@ class TieredPoller:
             return values, None
         return None, exc
 
+    async def _read_port(self) -> None:
+        """Read the smart port frame (see PORT_FRAME)."""
+        self._port_due = False
+        await self._do_read(*self.port)
+        self.port_reads += 1
+
     def island(self) -> bool:
         """True while the grid fault bits say the inverter runs an island."""
         value = self._cached(ISLAND_FLAG_REGISTER)
@@ -463,6 +535,9 @@ class TieredPoller:
             await self._do_read(*self.flag)
             self.flag_reads += 1
             fast = self.island()  # grid lost: read the control frame now
+            if self._port_due and not fast and self._can_poll():
+                # The port did not fit after the meter on the last tick.
+                await self._read_port()
         if self.control is not None and fast:
             values, _exc = await self._do_read(*self.control)
             self.control_reads += 1
@@ -482,6 +557,12 @@ class TieredPoller:
             self.meter_reads += 1
             if values is None:
                 self.meter_errors += 1
+        if self.port is not None and fast and not island:
+            self._port_due = True
+            if self._fits(next_tick)(Frame(self.port[0], self.port[1], 0)):
+                await self._read_port()
+        elif island:
+            self._port_due = False
         if island:
             if self.island_extra and (self._tick % ISLAND_EXTRA_SKIP_EVERY != 0 or not self.island_schedule.frames):
                 await self._do_read(*self.island_extra)

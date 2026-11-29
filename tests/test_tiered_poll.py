@@ -19,6 +19,7 @@ from custom_components.solis_modbus.tiered_poll import (
     CONTROL_FRAME,
     FLAG_FRAME,
     GRID_EVERY_TICKS,
+    HOURLY,
     INTER_FRAME_S,
     ISLAND_EXTRA,
     ISLAND_EXTRA_SKIP_EVERY,
@@ -26,6 +27,7 @@ from custom_components.solis_modbus.tiered_poll import (
     MAX_SIDE_FRAME_REGS,
     METER_FRAME,
     ONCE,
+    PORT_FRAME,
     Frame,
     TieredPoller,
     TierSchedule,
@@ -33,6 +35,7 @@ from custom_components.solis_modbus.tiered_poll import (
     build_plan,
     est_latency,
     meter_frame,
+    port_frame,
 )
 
 
@@ -46,7 +49,14 @@ def _group(definition: dict) -> SimpleNamespace:
 
 # The groups a single-battery hybrid without a parallel stack polls (the bench S6-EH3P):
 # 4.6.0 added BAT2 and parallel groups that are only created when those features are on.
-_NOT_ON_BENCH = {InverterFeature.BATTERY2, InverterFeature.PARALLEL, InverterFeature.PARALLEL_READINGS}
+# The bench has no second meter and no AC coupling either (entity registry 2026-11-29).
+_NOT_ON_BENCH = {
+    InverterFeature.BATTERY2,
+    InverterFeature.PARALLEL,
+    InverterFeature.PARALLEL_READINGS,
+    InverterFeature.DUAL_METER,
+    InverterFeature.AC_COUPLING,
+}
 
 
 def _hybrid_groups() -> list[SimpleNamespace]:
@@ -86,7 +96,13 @@ class TestBuildPlan:
         [
             (43137, 1),  # off-grid floor: 10 s
             (33217, 1),  # Battery Current Fast (mirror frame): 10 s on grid
-            (43024, 2),  # backup SoC floor: 60 s
+            (43024, 1),  # backup SoC and every other SoC level: 10 s (2026-11-29)
+            (43010, 1),  # max charge SoC: 10 s
+            (43677, 1),  # whether the off-grid floor applies: 10 s
+            (33022, 3),  # clock and PV energy: 5 min
+            (33161, 3),  # battery/grid energy: 5 min
+            (43141, HOURLY),  # time-charging, unused: 1 h
+            (43707, HOURLY),  # grid time of use V2, unused: 1 h
             (43117, 2),  # battery max currents: 60 s
             (44100, 2),  # dispatch block: 60 s
         ],
@@ -368,15 +384,17 @@ class TestIslandFrames:
         assert floor and floor[0].tier == 1
 
 
-def _meter_poller(link: FakeLink) -> TieredPoller:
+def _meter_poller(link: FakeLink, with_port: bool = True) -> TieredPoller:
     groups = _hybrid_groups()
     meter = meter_frame(groups)
-    control, frames = build_plan(groups, meter=meter)
+    port = port_frame(groups) if with_port else None
+    control, frames = build_plan(groups, meter=meter, port=port)
     return TieredPoller(
         control,
         frames,
         island_frames=build_island_frames(groups, control),
         meter=meter,
+        port=port,
         grid_every=GRID_EVERY_TICKS,
         flag=FLAG_FRAME,
         read=link.read,
@@ -427,7 +445,7 @@ class TestGridMeterFrame:
                 continue
             times = _starts(link, (f.start, f.count))
             gaps = [b - a for a, b in zip(times, times[1:], strict=False)][1:]
-            limit = 13.0 if f.tier == 1 else 75.0
+            limit = 15.0 if f.tier == 1 else 70.0  # 10 s / 60 s targets; 43677 is a frame of its own in the 10 s tier
             assert gaps and max(gaps) <= limit, f"tier {f.tier} frame {f.start}+{f.count} gaps {max(gaps or [0])}"
 
     async def test_island_keeps_the_control_frame_every_second_and_no_meter(self):
@@ -474,3 +492,114 @@ class TestGridFlagEverySecond:
         first_ctrl = next(t for t, s, c in new if (s, c) == CONTROL_FRAME)
         assert first_ctrl - link.reads[before][0] <= 1.0 + 1e-6
         assert flag_after
+
+
+class QuickLink(FakeLink):
+    """A datalogger quick enough that the smart port fits right after the meter."""
+
+    async def read(self, start: int, count: int, holding: bool):
+        values = await super().read(start, count, holding)
+        self.t = max(self.reads[-1][0] + 0.01, self.t - 0.08)
+        self.last_end = self.t
+        return values
+
+
+class TestSmartPortWithTheGridFrames:
+    """Lars 2026-11-29: grid, backup and smart port read together, as often as possible."""
+
+    def test_port_frame_is_used_and_left_out_of_the_tiers(self):
+        groups = _hybrid_groups()
+        port = port_frame(groups)
+        assert port == PORT_FRAME
+        _control, frames = build_plan(groups, meter=meter_frame(groups), port=port)
+        for f in frames:
+            assert not (f.start <= port[0] + port[1] - 1 and port[0] <= f.end), f"{f.start}+{f.count} overlaps the port"
+
+    def test_no_port_frame_when_no_group_polls_the_smart_port(self):
+        groups = [g for g in _hybrid_groups() if g.start_register != PORT_FRAME[0]]
+        assert port_frame(groups) is None
+
+    async def test_port_every_2_s_within_a_second_of_the_meter_on_grid(self):
+        link = FakeLink()
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 300)
+        port = _starts(link, PORT_FRAME)
+        meter = _starts(link, METER_FRAME)
+        periods = [b - a for a, b in zip(port, port[1:], strict=False)]
+        assert len(port) >= 148, len(port)
+        assert max(periods) <= 2.0 + 1e-6, max(periods)
+        # Each port read follows a meter read within the same second.
+        for t in port[1:]:
+            last_meter = max(m for m in meter if m <= t)
+            assert t - last_meter < 1.0, t - last_meter
+
+    async def test_port_goes_right_after_33116_when_it_does_not_fit_after_the_meter(self):
+        # With the bench latencies the control frame, the meter and the port do
+        # not fit in one second: the port goes on the tick between.
+        link = FakeLink()
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 120)
+        flags = _starts(link, FLAG_FRAME)
+        port = _starts(link, PORT_FRAME)
+        assert all(any(0 < t - f < 0.3 for f in flags) for t in port[1:])
+        reads = sorted(t for t, s, c in link.reads if s <= 33116 < s + c and (s, c) in (CONTROL_FRAME, FLAG_FRAME))
+        assert max(b - a for a, b in zip(reads, reads[1:], strict=False)) <= 1.0 + 1e-6
+
+    async def test_port_goes_right_after_the_meter_when_it_fits(self):
+        link = QuickLink()
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 120)
+        meter = _starts(link, METER_FRAME)
+        port = _starts(link, PORT_FRAME)
+        assert len(port) >= 58
+        assert all(any(0 < t - m < 0.5 for m in meter) for t in port)
+        reads = sorted(t for t, s, c in link.reads if s <= 33116 < s + c and (s, c) in (CONTROL_FRAME, FLAG_FRAME))
+        assert max(b - a for a, b in zip(reads, reads[1:], strict=False)) <= 1.0 + 1e-6
+
+    async def test_island_reads_no_port_frame_but_keeps_it_in_the_island_set(self):
+        link = FakeLink(island=True)
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 120)
+        assert poller.port_reads == 0  # only the island set reads it, at its own pace
+        island = poller.island_schedule.frames
+        assert any(f.covers(34391) for f in island)
+        assert any(f.covers(34391) and _starts(link, (f.start, f.count)) for f in island)
+
+    async def test_tiers_still_keep_their_pace_with_the_port(self):
+        link = FakeLink()
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 900)
+        for f in poller.schedule.frames:
+            if f.tier not in (1, 2):
+                continue
+            times = _starts(link, (f.start, f.count))
+            gaps = [b - a for a, b in zip(times, times[1:], strict=False)][1:]
+            limit = 15.0 if f.tier == 1 else 70.0  # 10 s / 60 s targets; 43677 is a frame of its own in the 10 s tier
+            assert gaps and max(gaps) <= limit, f"tier {f.tier} frame {f.start}+{f.count} gaps {max(gaps or [0])}"
+
+
+class TestRegisterMapTiers:
+    """The tiers from the register map (Lars 2026-11-29)."""
+
+    async def test_hourly_settings_are_read_at_start_and_then_once_an_hour(self):
+        link = FakeLink()
+        poller = _meter_poller(link)
+        await _run_for(poller, link, 4000)
+        hourly = [f for f in poller.schedule.frames if f.tier == HOURLY]
+        assert hourly
+        for f in hourly:
+            times = _starts(link, (f.start, f.count))
+            assert len(times) == 2, (f.start, times)
+            assert 3600.0 - 2 <= times[1] - times[0] <= 3600.0 + 300, (f.start, times)  # within minutes of the hour
+
+    def test_island_set_holds_max_charge_soc_and_the_off_grid_floor_switch(self):
+        control, _frames = build_plan(_hybrid_groups())
+        island = build_island_frames(_hybrid_groups(), control)
+        for reg in (43010, 43011, 43024, 43137, 43677):
+            assert any(f.covers(reg) for f in island), reg
+        assert all(f.count <= ISLAND_MAX_FRAME_REGS for f in island)
+
+    def test_pv_is_in_the_control_frame(self):
+        control, frames = build_plan(_hybrid_groups())
+        assert control[0] <= 33057 and 33058 < control[0] + control[1]
+        assert not any(f.covers(33057) for f in frames)
